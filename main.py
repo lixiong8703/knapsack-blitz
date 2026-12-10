@@ -1,251 +1,222 @@
-"""0/1 knapsack blitz: exact solver, fastest-method-per-case dispatch.
+"""Exact 0/1 knapsack solver: every case goes to the cheapest exact engine.
 
-Reads one batch from /input/<id>.in (the only file in /input) and writes one
-answer line per case to /output/<id>.out. When /input is absent (local runs),
-reads stdin and writes stdout instead. Python 3.13, standard library only.
-Empty input (no .in file and empty stdin, or an empty .in file) yields empty
-output and exit code 0 instead of crashing (R4 defensive fix, L3).
+A batch arrives as /input/<id>.in (the only file in /input) and one optimal
+answer per case leaves as /output/<id>.out. Without an /input directory
+(a local run), stdin is read and stdout written instead. Python 3.13,
+standard library only. A batch with no numbers at all yields no answers
+and exits 0 rather than crashing (empty-input guard).
 
-Per case, after dropping items that can never be used (weight > W, value 0):
-  1. all usable items fit  -> answer is their total value;
-  2. same-weight reduction -> keep only the top floor(W/w) values per weight
-     (an optimal solution takes at most that many of weight w, and takes the
-     highest-valued ones);
-  3. same-value reduction  -> keep only the lightest floor(W/min_w) items
-     per value (an optimal solution taking k items of one value takes the
-     k lightest, and k <= W / lightest weight);
-  4. dispatch to the cheapest exact method:
-       DP over capacities (n * (W+1) cells),
-       DP over values     (n * (V+1) cells, min weight per value),
-       meet in the middle (n <= 34, enumerate + prune + bisect),
-     with a Pareto-frontier method as a defensive fallback.
-Every method is exact; no approximation anywhere.
+Each case is handled in three steps. First, items that can never be taken
+(heavier than the capacity, or worth nothing) are discarded. Second, exact
+squeezes cut duplicates: for one weight, only the best floor(cap / weight)
+values can ever be used, and for one value, only the lightest
+floor(cap / lightest weight) items can ever be used. Third, the cheapest
+exact engine runs: capacity DP, value DP, or meet-in-the-middle, with a
+Pareto frontier as the fallback. Every engine returns the true optimum;
+nothing here approximates.
 """
 
 import os
 import sys
 from bisect import bisect_right
-from itertools import islice
+from heapq import merge as ordered_merge
+from itertools import groupby, islice
 
-INF = 1 << 62
-
-
-def dp_weight(items, W):
-    """Max value with capacity W; dp[c] = best value with capacity c."""
-    dp = [0] * (W + 1)
-    for w, v in items:
-        dp[w:] = [a if a >= b + v else b + v
-                  for a, b in zip(islice(dp, w, None), dp)]
-    return dp[W]
+LIMIT = 1 << 62
 
 
-def dp_value(items, W, total_v):
-    """Min weight per value; answer is the largest value whose weight <= W."""
-    dp = [INF] * (total_v + 1)
-    dp[0] = 0
-    for w, v in items:
-        dp[v:] = [a if a <= b + w else b + w
-                  for a, b in zip(islice(dp, v, None), dp)]
-    x = total_v
-    while dp[x] > W:
-        x -= 1
-    return x
+def capacity_dp(items, cap):
+    """Best value for capacity cap; best[c] holds the best value at c."""
+    best = [0] * (cap + 1)
+    for weight, value in items:
+        tail = islice(best, weight, None)
+        best[weight:] = [keep if keep >= take + value else take + value
+                         for keep, take in zip(tail, best)]
+    return best[cap]
 
 
-def pareto_frontier(items, W):
-    """Nondominated (weight, value) pairs, built item by item (exact).
+def value_dp(items, cap, total_value):
+    """Lightest weight per value; answer is the top value fitting in cap."""
+    min_w = [LIMIT] * (total_value + 1)
+    min_w[0] = 0
+    for weight, value in items:
+        tail = islice(min_w, value, None)
+        min_w[value:] = [keep if keep <= take + weight else take + weight
+                         for keep, take in zip(tail, min_w)]
+    for v in range(total_value, -1, -1):
+        if min_w[v] <= cap:
+            return v
+    return 0
 
-    Invariant: pairs sorted by weight ascending, values strictly ascending.
-    A pair dominated by an earlier one (same or less weight, at least as
-    much value) can never be part of an optimal completion, so dropping it
-    -- and generating new pairs only from kept pairs -- stays exact.
 
-    Memory valve: if the frontier ever passed 1,000,000 pairs, stop and
-    return the best value found so far (a valid lower bound, possibly not
-    optimal). Unreachable under the kit guarantee (this method only runs
-    when no bounded method applies); it exists so one pathological case
-    can never OOM-kill the whole batch.
+def frontier(items, cap):
+    """Nondominated (weight, value) pairs, grown one item at a time (exact).
+
+    The list stays sorted by weight with values strictly rising, so a pair
+    that an earlier pair dominates (no heavier, at least as valuable) can
+    never belong to an optimal finish and is dropped, along with every
+    pair it would have spawned.
+
+    Safety valve: should the list ever pass 1,000,000 pairs, stop and hand
+    back the best value seen so far (a valid lower bound, maybe not optimal).
+    The kit's bounds keep this unreachable -- this engine only runs when no
+    bounded engine applies -- but one freak case must never OOM the batch.
     """
-    pts = [(0, 0)]
-    for w, v in items:
-        new = []
-        for pw, pv in pts:
-            nw = pw + w
-            if nw > W:
+    points = [(0, 0)]
+    for weight, value in items:
+        extended = []
+        for pw, pv in points:
+            nw = pw + weight
+            if nw > cap:
                 break
-            new.append((nw, pv + v))
-        merged = []
-        i = 0
-        j = 0
-        best = -1
-        npts = len(pts)
-        nnew = len(new)
-        while i < npts or j < nnew:
-            if j >= nnew or (i < npts and pts[i][0] <= new[j][0]):
-                pw, pv = pts[i]
-                i += 1
-            else:
-                pw, pv = new[j]
-                j += 1
-            if pv > best:
-                best = pv
-                merged.append((pw, pv))
-        pts = merged
-        if len(pts) > 1000000:
-            return pts
-    return pts
+            extended.append((nw, pv + value))
+        kept_pairs = []
+        top = -1
+        for pw, pv in ordered_merge(points, extended, key=lambda pair: pair[0]):
+            if pv > top:
+                top = pv
+                kept_pairs.append((pw, pv))
+        points = kept_pairs
+        if len(points) > 1_000_000:
+            return points
+    return points
 
 
-def meet_in_middle(items, W):
-    """Split in halves, enumerate each half's nondominated pairs, combine."""
-    n = len(items)
-    half = n // 2
-    left = pareto_frontier(items[:half], W)
-    right = pareto_frontier(items[half:], W)
-    rw = [p[0] for p in right]
-    rv = [p[1] for p in right]
+def split_search(items, cap):
+    """Cut the items in half, list each half's frontier, then combine."""
+    half = len(items) // 2
+    left = frontier(items[:half], cap)
+    right = frontier(items[half:], cap)
+    right_weights = [p[0] for p in right]
+    right_values = [p[1] for p in right]
     best = 0
     for pw, pv in left:
-        i = bisect_right(rw, W - pw) - 1
-        if i >= 0:
-            tot = pv + rv[i]
-            if tot > best:
-                best = tot
+        slot = bisect_right(right_weights, cap - pw) - 1
+        if slot >= 0:
+            best = max(best, pv + right_values[slot])
     return best
 
 
-def solve_case(items, W):
-    """items: usable (weight, value) pairs with weight <= W and value > 0."""
+def _trim_by_weight(items, cap):
+    """Per weight, keep only the highest-valued floor(cap / weight) items."""
+    ordered = sorted(items, key=lambda pair: (pair[0], -pair[1]))
+    kept = []
+    for weight, group in groupby(ordered, key=lambda pair: pair[0]):
+        same = list(group)
+        limit = cap // weight
+        kept.extend(same[:limit])
+    return kept
+
+
+def _trim_by_value(items, cap):
+    """Per value, keep only the lightest floor(cap / lightest weight) items."""
+    ordered = sorted(items, key=lambda pair: (pair[1], pair[0]))
+    kept = []
+    for value, group in groupby(ordered, key=lambda pair: pair[1]):
+        same = list(group)
+        limit = cap // same[0][0]
+        kept.extend(same[:limit])
+    return kept
+
+
+def _cheapest(n, cap, total_value):
+    """Pick the cheapest engine: 0 = capacity DP, 1 = value DP, 2 = MITM.
+
+    Ties go to the earlier engine. None means no bounded engine applies
+    and the caller falls back to the Pareto frontier.
+    """
+    options = []
+    if cap <= 10_000_000:
+        options.append((n * (cap + 1), 0))
+    if total_value <= 10_000_000:
+        options.append((n * (total_value + 1), 1))
+    if n <= 34:
+        half = n // 2
+        options.append((6 * ((1 << half) + (1 << (n - half))), 2))
+    if not options:
+        return None
+    options.sort()
+    return options[0][1]
+
+
+def best_value(items, cap):
+    """Optimum for one case; items already filtered to weight <= cap, value > 0."""
     if not items:
         return 0
-    sum_w = 0
-    sum_v = 0
-    for w, v in items:
-        sum_w += w
-        sum_v += v
-    if sum_w <= W:
-        return sum_v
-    # Same-weight reduction: keep top floor(W/w) values per weight.
-    items.sort(key=lambda t: (t[0], -t[1]))
-    kept = []
+    weight_sum = sum(w for w, _ in items)
+    value_sum = sum(v for _, v in items)
+    if weight_sum <= cap:
+        return value_sum
+    items = _trim_by_weight(items, cap)
+    items = _trim_by_value(items, cap)
+    weight_sum = sum(w for w, _ in items)
+    value_sum = sum(v for _, v in items)
+    if weight_sum <= cap:
+        return value_sum
     n = len(items)
-    i = 0
-    while i < n:
-        w = items[i][0]
-        j = i + 1
-        while j < n and items[j][0] == w:
-            j += 1
-        k = W // w
-        if k > j - i:
-            k = j - i
-        kept.extend(items[i:i + k])
-        i = j
-    items = kept
-    # Same-value reduction: keep lightest floor(W/min_w) items per value.
-    items.sort(key=lambda t: (t[1], t[0]))
-    kept = []
-    n = len(items)
-    i = 0
-    while i < n:
-        v = items[i][1]
-        j = i + 1
-        while j < n and items[j][1] == v:
-            j += 1
-        k = W // items[i][0]
-        if k > j - i:
-            k = j - i
-        kept.extend(items[i:i + k])
-        i = j
-    items = kept
-    sum_w = 0
-    sum_v = 0
-    for w, v in items:
-        sum_w += w
-        sum_v += v
-    if sum_w <= W:
-        return sum_v
-    n = len(items)
-    # Cheapest exact method wins. Bounds keep the chosen cost small:
-    # the kit guarantees at least one of n*W, n*V <= 2e6, n <= 30, all-fit.
-    cost_w = n * (W + 1) if W <= 10000000 else None
-    cost_v = n * (sum_v + 1) if sum_v <= 10000000 else None
-    cost_m = None
-    if n <= 34:
-        cost_m = 6 * ((1 << (n // 2)) + (1 << (n - n // 2)))
-    best_cost = None
-    method = None
-    if cost_w is not None and (best_cost is None or cost_w < best_cost):
-        best_cost = cost_w
-        method = 0
-    if cost_v is not None and (best_cost is None or cost_v < best_cost):
-        best_cost = cost_v
-        method = 1
-    if cost_m is not None and (best_cost is None or cost_m < best_cost):
-        best_cost = cost_m
-        method = 2
+    # Cheapest exact engine wins. The bounds keep the chosen cost small:
+    # the kit guarantees at least one of n*cap, n*value_sum <= 2e6,
+    # n <= 30, or all-fit.
+    method = _cheapest(n, cap, value_sum)
     if method == 0:
-        return dp_weight(items, W)
+        return capacity_dp(items, cap)
     if method == 1:
-        return dp_value(items, W, sum_v)
+        return value_dp(items, cap, value_sum)
     if method == 2:
-        return meet_in_middle(items, W)
-    return pareto_frontier(items, W)[-1][1]
+        return split_search(items, cap)
+    return frontier(items, cap)[-1][1]
 
 
-def solve_all(nums):
-    """Parse the whole batch (list of ints) and return answer lines.
+def batch_answers(numbers):
+    """Turn the whole batch (flat int list) into one answer line per case.
 
-    Empty input (no numbers at all) returns no answers instead of raising
-    IndexError; the caller then writes empty output (R4, L3).
+    An empty batch (no numbers at all) yields no answers instead of raising
+    an index error; the caller then writes empty output.
     """
-    if not nums:
+    if not numbers:
         return []
-    idx = 0
-    t = nums[0]
-    idx = 1
-    out = []
-    for _ in range(t):
-        n = nums[idx]
-        W = nums[idx + 1]
-        idx += 2
+    count = numbers[0]
+    cursor = 1
+    answers = []
+    for _ in range(count):
+        n = numbers[cursor]
+        cap = numbers[cursor + 1]
+        cursor += 2
         items = []
         for _ in range(n):
-            w = nums[idx]
-            v = nums[idx + 1]
-            idx += 2
-            if w <= W and v:
+            w = numbers[cursor]
+            v = numbers[cursor + 1]
+            cursor += 2
+            if w <= cap and v:
                 items.append((w, v))
-        out.append(str(solve_case(items, W)))
-    return out
+        answers.append(str(best_value(items, cap)))
+    return answers
 
 
 def main():
-    in_dir = os.environ.get("KNAP_INPUT_DIR", "/input")
-    out_dir = os.environ.get("KNAP_OUTPUT_DIR", "/output")
-    in_path = None
-    case_id = None
+    in_root = os.environ.get("KNAP_INPUT_DIR", "/input")
+    out_root = os.environ.get("KNAP_OUTPUT_DIR", "/output")
     try:
-        names = sorted(nm for nm in os.listdir(in_dir) if nm.endswith(".in"))
+        found = sorted(name for name in os.listdir(in_root)
+                       if name.endswith(".in"))
     except OSError:
-        names = []
-    if names:
-        in_path = os.path.join(in_dir, names[0])
-        case_id = names[0][:-3]
-    if in_path is not None:
-        with open(in_path, "rb") as fh:
-            data = fh.read()
-        if not data.split():
+        found = []
+    if found:
+        stem = found[0][:-3]
+        with open(os.path.join(in_root, found[0]), "rb") as handle:
+            raw = handle.read()
+        if not raw.split():
             sys.stderr.write("knapsack-blitz: empty input file; wrote empty output\n")
-        answers = solve_all(list(map(int, data.split())))
-        os.makedirs(out_dir, exist_ok=True)
-        with open(os.path.join(out_dir, case_id + ".out"), "w") as fh:
-            fh.write("\n".join(answers))
-            fh.write("\n")
+        answers = batch_answers(list(map(int, raw.split())))
+        os.makedirs(out_root, exist_ok=True)
+        with open(os.path.join(out_root, stem + ".out"), "w") as handle:
+            handle.write("\n".join(answers))
+            handle.write("\n")
     else:
-        data = sys.stdin.buffer.read()
-        if not data.split():
+        raw = sys.stdin.buffer.read()
+        if not raw.split():
             sys.stderr.write("knapsack-blitz: no .in file and empty stdin; no answers\n")
-        answers = solve_all(list(map(int, data.split())))
+        answers = batch_answers(list(map(int, raw.split())))
         sys.stdout.write("\n".join(answers))
         sys.stdout.write("\n")
 
