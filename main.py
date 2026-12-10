@@ -3,6 +3,8 @@
 Reads one batch from /input/<id>.in (the only file in /input) and writes one
 answer line per case to /output/<id>.out. When /input is absent (local runs),
 reads stdin and writes stdout instead. Python 3.13, standard library only.
+Empty input (no .in file and empty stdin, or an empty .in file) yields empty
+output and exit code 0 instead of crashing (R4 defensive fix, L3).
 
 Per case, after dropping items that can never be used (weight > W, value 0):
   1. all usable items fit  -> answer is their total value;
@@ -191,7 +193,13 @@ def solve_case(items, W):
 
 
 def solve_all(nums):
-    """Parse the whole batch (list of ints) and return answer lines."""
+    """Parse the whole batch (list of ints) and return answer lines.
+
+    Empty input (no numbers at all) returns no answers instead of raising
+    IndexError; the caller then writes empty output (R4, L3).
+    """
+    if not nums:
+        return []
     idx = 0
     t = nums[0]
     idx = 1
@@ -226,6 +234,8 @@ def main():
     if in_path is not None:
         with open(in_path, "rb") as fh:
             data = fh.read()
+        if not data.split():
+            sys.stderr.write("knapsack-blitz: empty input file; wrote empty output\n")
         answers = solve_all(list(map(int, data.split())))
         os.makedirs(out_dir, exist_ok=True)
         with open(os.path.join(out_dir, case_id + ".out"), "w") as fh:
@@ -233,6 +243,8 @@ def main():
             fh.write("\n")
     else:
         data = sys.stdin.buffer.read()
+        if not data.split():
+            sys.stderr.write("knapsack-blitz: no .in file and empty stdin; no answers\n")
         answers = solve_all(list(map(int, data.split())))
         sys.stdout.write("\n".join(answers))
         sys.stdout.write("\n")
